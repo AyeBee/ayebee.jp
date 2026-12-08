@@ -1,7 +1,7 @@
 // Next.js App Router 用の問い合わせAPI
 // - ランタイム: Node.js（Edge不可：nodemailer使用のため）
 // - 送信: AWS SES (SMTP) 経由
-// - 軽量レート制限 & 簡易バリデーション & hCaptcha対応
+// - 軽量レート制限 & 簡易バリデーション & Turnstile対応
 
 import { NextRequest, NextResponse } from "next/server";
 import nodemailer from "nodemailer";
@@ -40,8 +40,17 @@ const rateLimit = (ip: string): boolean => {
   return true;
 };
 
+// Nodemailer に渡す宛先は表示名やアドレス一覧を含まない単一アドレスに限定する。
 const isEmail = (s: string): boolean => {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s);
+  if (s.length > 254 || /\s/.test(s)) return false;
+  const [local, domain, extra] = s.split("@");
+  if (!local || !domain || extra !== undefined || local.length > 64) return false;
+
+  const atom = /^[A-Za-z0-9!#$%&'*+\/=?^_`{|}~-]+$/;
+  const label = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
+  const labels = domain.split(".");
+  return local.split(".").every((part) => atom.test(part)) &&
+    labels.length >= 2 && labels.every((part) => label.test(part));
 };
 
 const sanitize = (s: string): string => {
@@ -77,10 +86,16 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const body = await req.json().catch(() => ({}) as any);
+    const body = await req.json().catch(() => null);
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return NextResponse.json(
+        { ok: false, type: "invalid-request", error: "Invalid payload" },
+        { status: 400 },
+      );
+    }
     const organization = sanitize(body.organization || "");
     const name = sanitize(body.name);
-    const email = sanitize(body.email);
+    const email = typeof body.email === "string" ? body.email.trim() : "";
     const message = sanitize(body.message);
     const website = sanitize(body.website || ""); // ハニーポット
     const token = body.token ? String(body.token) : "";
@@ -122,12 +137,12 @@ export async function POST(req: NextRequest) {
     );
 
     const outcome = await verifyRes.json();
-    if (!outcome.success) {
+    if (!verifyRes.ok || outcome?.success !== true) {
       return NextResponse.json(
         {
           ok: false,
           type: "robot",
-          error: `verify failed: ${verifyRes.status}`,
+          error: "Could not verify captcha token.",
         },
         { status: 502 },
       );
@@ -142,11 +157,12 @@ export async function POST(req: NextRequest) {
     ] as const;
     for (const k of requiredEnv) {
       if (!process.env[k]) {
+        console.error(`[contact] Missing required setting: ${k}`);
         return NextResponse.json(
           {
             ok: false,
             type: "server",
-            error: `Server misconfigured: ${k} missing`,
+            error: "Contact service is unavailable.",
           },
           { status: 500 },
         );
@@ -171,43 +187,27 @@ export async function POST(req: NextRequest) {
     try {
       await transporter.sendMail({
         from: process.env.MAIL_FROM!, // ← あなたのドメイン
-        to: email, // ← ユーザーのメール
+        to: { name: "", address: email },
         replyTo: process.env.MAIL_TO!, // 返信先はあなた側に
         headers: {
           "Auto-Submitted": "auto-replied",
           "X-Auto-Response-Suppress": "All",
         },
         subject: "【自動返信】お問い合わせを受け付けました",
-        text: `${name} 様
+        // 宛先は確認されていないため、フォームの入力内容を転送しない。
+        text: `ayebee.jp のお問い合わせフォームから送信を受け付けました。
 
-あやびーと申します。
-
-この度はウェブサイトよりお問い合わせありがとうございました。
-以下の内容で受け付けました。
-
-すべてのお問い合わせに返信することはできませんが、すべて目を通しております。
-
-------------------------------
-組織名: ${organization || "（未入力）"}
-お名前: ${name}
-メール: ${email}
-
-メッセージ:
-${message}
-------------------------------
-
-この度はお問い合わせいただきありがとうございました。
-
-※本メールは送信専用の自動送信です。`,
+この送信にお心当たりがない場合は、本メールを破棄してください。
+※本メールは自動送信です。`,
       });
-    } catch (e: any) {
-      // ここで失敗したらメアドの指定不備の可能性があるので400で返す
+    } catch {
+      // SMTP の応答や送信先を公開レスポンスやログに含めない。
+      console.error("[contact] Could not send the automatic acknowledgement.");
       return NextResponse.json(
         {
           ok: false,
           type: "auto-response-email",
           error: "Auto response email did not reach.",
-          details: e ? [e.message] : [],
         },
         { status: 400 },
       );
@@ -217,7 +217,7 @@ ${message}
     const info = await transporter.sendMail({
       from: process.env.MAIL_FROM!,
       to: process.env.MAIL_TO!,
-      replyTo: `${name} <${email}>`,
+      replyTo: { name, address: email },
       subject: `【ayebee.jpの問い合わせ】${name}${organization ? ` / ${organization}` : ""}`,
       text: `
 以下の通り問い合わせがありました。
@@ -233,13 +233,13 @@ ${message}
     });
 
     return NextResponse.json({ ok: true, id: info.messageId });
-  } catch (e: any) {
+  } catch {
+    console.error("[contact] Could not process the inquiry.");
     return NextResponse.json(
       {
         ok: false,
         type: "inquiry-email",
         error: "Failed to accept your inquiry email.",
-        details: e ? [e.message] : [],
       },
       { status: 500 },
     );
